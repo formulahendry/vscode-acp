@@ -50,6 +50,7 @@ The extension comes with default configurations for:
 | OpenCode | `npx opencode-ai@latest acp` |
 | OpenClaw | `npx openclaw acp` |
 | [Kiro CLI](https://kiro.dev/docs/cli/acp/) | `kiro-cli acp` |
+| [Kit](https://github.com/speakeasy-api/kit#install) | `kit acp` |
 | [Hermes Agent](https://hermes-agent.nousresearch.com/docs/user-guide/features/acp) | `hermes acp` |
 
 You can add custom agent configurations in settings.
