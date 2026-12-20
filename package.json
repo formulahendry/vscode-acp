@@ -361,6 +361,13 @@
               ],
               "env": {}
             },
+            "Kit": {
+              "command": "kit",
+              "args": [
+                "acp"
+              ],
+              "env": {}
+            },
             "Hermes Agent": {
               "command": "hermes",
               "args": [
