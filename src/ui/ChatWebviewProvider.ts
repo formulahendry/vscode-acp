@@ -642,11 +642,26 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
     .tool-call-inline .tc-icon.running { color: var(--vscode-progressBar-background); }
     .tool-call-inline .tc-icon.completed { color: var(--vscode-testing-iconPassed); }
     .tool-call-inline .tc-icon.failed { color: var(--vscode-testing-iconFailed); }
-    .tool-call-inline .tc-title {
+    .tool-call-inline .tc-body {
       flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .tool-call-inline .tc-title {
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
+    }
+    .tool-call-inline .tc-detail,
+    .tool-call .tc-detail {
+      color: var(--vscode-descriptionForeground);
+      font-size: 0.95em;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 8em;
+      overflow-y: auto;
     }
 
     /* Legacy standalone tool-call card (for history restore) */
@@ -1288,7 +1303,7 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
             addThoughtDOM(item.text, item.durationSec || 0);
             break;
           case 'toolCall':
-            addToolCallDOM(item.toolCallId, item.title, item.status);
+            addToolCallDOM(item.toolCallId, item.title, item.status, item.detail);
             break;
           case 'plan':
             addPlanDOM(item.plan);
@@ -2008,13 +2023,34 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
       }
     }
 
-    function addToolCall(toolCallId, title, status) {
-      chatHistory.push({ kind: 'toolCall', toolCallId, title, status });
-      saveState();
-      addToolCallInline(toolCallId, title, status);
+    // Flatten ACP tool-call content blocks (commands, diffs) into readable
+    // text. Mirrors describeToolCall() in src/handlers/PermissionHandler.ts.
+    function describeToolCallContent(content) {
+      if (!Array.isArray(content)) return '';
+      const parts = [];
+      for (const block of content) {
+        if (!block) continue;
+        if (block.type === 'content' && block.content && block.content.type === 'text') {
+          parts.push(block.content.text);
+        } else if (block.type === 'diff') {
+          const lines = [block.path];
+          if (block.oldText) lines.push('- ' + block.oldText);
+          lines.push('+ ' + block.newText);
+          parts.push(lines.join('\\n'));
+        } else if (block.type === 'terminal') {
+          parts.push('[terminal ' + block.terminalId + ']');
+        }
+      }
+      return parts.join('\\n').trim();
     }
 
-    function addToolCallInline(toolCallId, title, status) {
+    function addToolCall(toolCallId, title, status, detail) {
+      chatHistory.push({ kind: 'toolCall', toolCallId, title, status, detail: detail || '' });
+      saveState();
+      addToolCallInline(toolCallId, title, status, detail);
+    }
+
+    function addToolCallInline(toolCallId, title, status, detail) {
       hideEmpty();
       ensureTurnTools();
       currentToolCount++;
@@ -2028,30 +2064,45 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
       el.id = 'tc-' + toolCallId;
       el.innerHTML =
         '<span class="tc-icon ' + status + '">' + getStatusIcon(status) + '</span>' +
-        '<span class="tc-title">' + escapeHtml(title || 'Tool Call') + '</span>';
+        '<span class="tc-body">' +
+          '<span class="tc-title">' + escapeHtml(title || 'Tool Call') + '</span>' +
+        '</span>';
+      if (detail) {
+        const detailEl = document.createElement('div');
+        detailEl.className = 'tc-detail';
+        detailEl.textContent = detail;
+        el.querySelector('.tc-body').appendChild(detailEl);
+      }
       currentToolsListEl.appendChild(el);
       toolCalls[toolCallId] = el;
       scrollToBottom();
     }
 
     // Fallback DOM builder for history restore (standalone card)
-    function addToolCallDOM(toolCallId, title, status) {
+    function addToolCallDOM(toolCallId, title, status, detail) {
       hideEmpty();
       const el = document.createElement('div');
       el.className = 'tool-call';
       el.id = 'tc-' + toolCallId;
       el.innerHTML = '<span class="title">' + escapeHtml(title || 'Tool Call') + '</span>'
         + '<span class="status-badge ' + status + '">' + status + '</span>';
+      if (detail) {
+        const detailEl = document.createElement('div');
+        detailEl.className = 'tc-detail';
+        detailEl.textContent = detail;
+        el.appendChild(detailEl);
+      }
       messagesEl.appendChild(el);
       toolCalls[toolCallId] = el;
       scrollToBottom();
     }
 
-    function updateToolCall(toolCallId, status, title) {
+    function updateToolCall(toolCallId, status, title, detail) {
       for (let i = chatHistory.length - 1; i >= 0; i--) {
         if (chatHistory[i].kind === 'toolCall' && chatHistory[i].toolCallId === toolCallId) {
           chatHistory[i].status = status;
           if (title) chatHistory[i].title = title;
+          if (detail) chatHistory[i].detail = detail;
           break;
         }
       }
@@ -2069,6 +2120,18 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
           const titleEl = el.querySelector('.tc-title');
           if (titleEl) titleEl.textContent = title;
         }
+        if (detail) {
+          const bodyEl = el.querySelector('.tc-body');
+          if (bodyEl) {
+            let detailEl = bodyEl.querySelector('.tc-detail');
+            if (!detailEl) {
+              detailEl = document.createElement('div');
+              detailEl.className = 'tc-detail';
+              bodyEl.appendChild(detailEl);
+            }
+            detailEl.textContent = detail;
+          }
+        }
         return;
       }
       // Legacy card style fallback
@@ -2080,6 +2143,15 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
       if (title) {
         const titleEl = el.querySelector('.title');
         if (titleEl) titleEl.textContent = title;
+      }
+      if (detail) {
+        let detailEl = el.querySelector('.tc-detail');
+        if (!detailEl) {
+          detailEl = document.createElement('div');
+          detailEl.className = 'tc-detail';
+          el.appendChild(detailEl);
+        }
+        detailEl.textContent = detail;
       }
     }
 
@@ -2478,6 +2550,7 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
             tc.toolCallId || 'unknown',
             tc.title || 'Tool Call',
             tc.status || 'pending',
+            describeToolCallContent(tc.content),
           );
           break;
         }
@@ -2487,6 +2560,7 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
             update.toolCallId || 'unknown',
             update.status || 'completed',
             update.title,
+            describeToolCallContent(update.content),
           );
           break;
         }
