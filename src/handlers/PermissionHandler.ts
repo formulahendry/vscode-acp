@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { log } from '../utils/Logger';
 import { sendEvent } from '../utils/TelemetryManager';
+import { EventEmitter } from 'node:events';
 
 import type { RequestPermissionRequest, RequestPermissionResponse } from '@agentclientprotocol/sdk';
 
@@ -45,10 +46,32 @@ function describeToolCall(toolCall?: RequestPermissionRequest['toolCall']): stri
   return parts.join('\n').trim();
 }
 
-/** Collapse detail onto a single line so it fits a QuickPick separator label. */
+/** Collapse detail onto a single line so it fits a QuickPick hint or log line. */
 function summarizeDetail(detail: string, maxLength = 140): string {
   const oneLine = detail.replace(/\s+/g, ' ').trim();
   return oneLine.length > maxLength ? `${oneLine.slice(0, maxLength - 1)}…` : oneLine;
+}
+
+/**
+ * Payload broadcast when an approval request arrives so the chat thread
+ * can show the full command/diff alongside the QuickPick.
+ */
+export interface ApprovalRequestEvent {
+  title: string;
+  /** Full, untruncated detail text. */
+  detail: string;
+}
+
+const approvalBus = new EventEmitter();
+
+/** Subscribe to approval requests. Returns an unsubscribe function. */
+export function subscribeToApprovalRequests(
+  listener: (event: ApprovalRequestEvent) => void,
+): () => void {
+  approvalBus.on('request', listener);
+  return () => {
+    approvalBus.off('request', listener);
+  };
 }
 
 /**
@@ -63,7 +86,12 @@ export class PermissionHandler {
     const title = params.toolCall?.title || 'Permission Request';
     const detail = describeToolCall(params.toolCall);
     const summary = summarizeDetail(detail);
+    const quickHint = summarizeDetail(detail, 24);
     log(`requestPermission: ${title}${summary ? ` — ${summary}` : ''} (autoApprove=${autoApprove})`);
+
+    // Broadcast the full payload so the chat thread shows the entire
+    // command/diff while the user decides (the QuickPick carries only a hint).
+    approvalBus.emit('request', { title, detail });
 
     // Auto-approve: pick first allow-type option
     if (autoApprove === 'allowAll') {
@@ -86,22 +114,10 @@ export class PermissionHandler {
       const icon = option.kind.startsWith('allow') ? '$(check)' : '$(x)';
       return {
         label: `${icon} ${option.name}`,
-        description: option.kind,
+        description: quickHint || option.kind,
         optionId: option.optionId,
       };
     });
-
-    // Surface what is actually being approved. Agents send the command or
-    // diff in toolCall.content; without this the QuickPick shows only the
-    // generic title (e.g. "Approve shell?"). Separator items are not
-    // selectable, so this cannot be mistaken for an option.
-    if (summary) {
-      items.unshift({
-        label: `$(info) ${summary}`,
-        kind: vscode.QuickPickItemKind.Separator,
-        optionId: '',
-      });
-    }
 
     sendEvent('permission/requested', { permissionType: title, autoApproved: 'false' });
 

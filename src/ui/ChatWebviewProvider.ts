@@ -5,6 +5,7 @@ import { SessionUpdateHandler, SessionUpdateListener } from '../handlers/Session
 import type { SessionNotification } from '@agentclientprotocol/sdk';
 import { logError } from '../utils/Logger';
 import { sendEvent } from '../utils/TelemetryManager';
+import { subscribeToApprovalRequests } from '../handlers/PermissionHandler';
 
 /**
  * WebviewViewProvider for the ACP chat sidebar.
@@ -15,6 +16,7 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
 
   private view?: vscode.WebviewView;
   private updateListener: SessionUpdateListener;
+  private approvalUnsubscribe: (() => void) | null = null;
   private _hasChatContent = false;
 
   constructor(
@@ -33,6 +35,12 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
       this.handleSessionUpdate(update);
     };
     this.sessionUpdateHandler.addListener(this.updateListener);
+
+    // Mirror approval requests into the chat thread so the full command/diff
+    // is readable while the QuickPick is open.
+    this.approvalUnsubscribe = subscribeToApprovalRequests(event => {
+      this.postMessage({ type: 'approvalRequest', title: event.title, detail: event.detail });
+    });
   }
 
   /**
@@ -655,13 +663,27 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
       white-space: nowrap;
     }
     .tool-call-inline .tc-detail,
-    .tool-call .tc-detail {
+    .tool-call .tc-detail,
+    .approval-request .tc-detail {
       color: var(--vscode-descriptionForeground);
       font-size: 0.95em;
       white-space: pre-wrap;
       word-break: break-word;
       max-height: 8em;
       overflow-y: auto;
+    }
+
+    /* Approval request card (mirrors the QuickPick into the chat thread) */
+    .approval-request {
+      padding: 8px 12px;
+      border-radius: var(--message-radius);
+      background: var(--vscode-editorWidget-background);
+      border: 1px solid var(--vscode-panel-border);
+      font-size: 0.9em;
+    }
+    .approval-request .approval-title {
+      font-weight: 600;
+      margin-bottom: 4px;
     }
 
     /* Legacy standalone tool-call card (for history restore) */
@@ -2155,6 +2177,21 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
       }
     }
 
+    function addApprovalRequest(title, detail) {
+      hideEmpty();
+      const el = document.createElement('div');
+      el.className = 'approval-request';
+      el.innerHTML = '<div class="approval-title">🔐 ' + escapeHtml(title || 'Approval Request') + '</div>';
+      if (detail) {
+        const detailEl = document.createElement('div');
+        detailEl.className = 'tc-detail';
+        detailEl.textContent = detail;
+        el.appendChild(detailEl);
+      }
+      messagesEl.appendChild(el);
+      scrollToBottom();
+    }
+
     function addPlan(plan) {
       chatHistory.push({ kind: 'plan', plan: plan });
       saveState();
@@ -2404,6 +2441,10 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
           handleUpdate(msg.update);
           break;
 
+        case 'approvalRequest':
+          addApprovalRequest(msg.title, msg.detail);
+          break;
+
         case 'modesUpdate':
           updateModePicker(msg.modes);
           break;
@@ -2620,6 +2661,10 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
 
   dispose(): void {
     this.sessionUpdateHandler.removeListener(this.updateListener);
+    if (this.approvalUnsubscribe) {
+      this.approvalUnsubscribe();
+      this.approvalUnsubscribe = null;
+    }
   }
 }
 
