@@ -2198,6 +2198,9 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
 
     function addApprovalRequest(title, detail) {
       hideEmpty();
+      // Place the approval inside this turn's tool-call section so it reads
+      // as a precursor to the tool call that follows (created on demand).
+      ensureTurnTools();
       const el = document.createElement('div');
       el.className = 'approval-request';
       el.innerHTML = '<div class="approval-title">🔐 ' + escapeHtml(title || 'Approval Request') + '</div>';
@@ -2207,7 +2210,7 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
         detailEl.textContent = detail;
         el.appendChild(detailEl);
       }
-      messagesEl.appendChild(el);
+      currentToolsListEl.appendChild(el);
       scrollToBottom();
     }
 
