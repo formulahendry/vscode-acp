@@ -86,7 +86,7 @@ export class PermissionHandler {
     const title = params.toolCall?.title || 'Permission Request';
     const detail = describeToolCall(params.toolCall);
     const summary = summarizeDetail(detail);
-    const quickHint = summarizeDetail(detail, 24);
+    const quickHint = summarizeDetail(detail, 60);
     log(`requestPermission: ${title}${summary ? ` — ${summary}` : ''} (autoApprove=${autoApprove})`);
 
     // Broadcast the full payload so the chat thread shows the entire
@@ -114,7 +114,7 @@ export class PermissionHandler {
       const icon = option.kind.startsWith('allow') ? '$(check)' : '$(x)';
       return {
         label: `${icon} ${option.name}`,
-        description: quickHint || option.kind,
+        description: option.kind === 'allow_once' ? quickHint || option.kind : option.kind,
         optionId: option.optionId,
       };
     });

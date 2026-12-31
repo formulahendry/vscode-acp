@@ -662,6 +662,10 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
       text-overflow: ellipsis;
       white-space: nowrap;
     }
+    .tool-call-inline.has-detail { cursor: pointer; }
+    .tool-call-inline.has-detail .tc-title::before { content: '▸ '; }
+    .tool-call-inline.has-detail.expanded .tc-title::before { content: '▾ '; }
+    .tool-call-inline .tc-detail.collapsed { display: none; }
     .tool-call-inline .tc-detail,
     .tool-call .tc-detail,
     .approval-request .tc-detail {
@@ -2010,6 +2014,19 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
     }
 
     // Ensure the current turn has a tools container
+    // Make a tool-call detail block collapsible (collapsed by default). Clicking
+    // the card toggles it; clicks inside the detail are ignored so output text
+    // can still be selected and copied.
+    function makeDetailCollapsible(cardEl, detailEl) {
+      detailEl.classList.add('collapsed');
+      cardEl.classList.add('has-detail');
+      cardEl.addEventListener('click', e => {
+        if (detailEl.contains(e.target)) return;
+        detailEl.classList.toggle('collapsed');
+        cardEl.classList.toggle('expanded', !detailEl.classList.contains('collapsed'));
+      });
+    }
+
     function ensureTurnTools() {
       if (!currentTurnEl) {
         // Create turn container if none (e.g., tool call before first text)
@@ -2094,6 +2111,7 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
         detailEl.className = 'tc-detail';
         detailEl.textContent = detail;
         el.querySelector('.tc-body').appendChild(detailEl);
+        makeDetailCollapsible(el, detailEl);
       }
       currentToolsListEl.appendChild(el);
       toolCalls[toolCallId] = el;
@@ -2150,6 +2168,7 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
               detailEl = document.createElement('div');
               detailEl.className = 'tc-detail';
               bodyEl.appendChild(detailEl);
+              makeDetailCollapsible(el, detailEl);
             }
             detailEl.textContent = detail;
           }
