@@ -5,6 +5,69 @@ import { SessionUpdateHandler, SessionUpdateListener } from '../handlers/Session
 import type { SessionNotification } from '@agentclientprotocol/sdk';
 import { logError } from '../utils/Logger';
 import { sendEvent } from '../utils/TelemetryManager';
+import { subscribeToApprovalRequests } from '../handlers/PermissionHandler';
+
+/**
+ * Generic context-window usage for the chat meter, mirroring the ACP
+ * UsageUpdate shape ({ used, size }) rather than any single agent's field
+ * names. `isEstimate` is true when the agent reports the count as approximate.
+ */
+interface ContextUsage {
+  used: number;
+  size: number;
+  isEstimate: boolean;
+}
+
+/**
+ * Extract context-window usage from an ACP prompt response, agent-agnostically.
+ *
+ * The ACP spec models this as a UsageUpdate ({ used, size }); agents may instead
+ * surface the same numbers under `_meta` (ZeroClaw nests them under
+ * `_meta.zeroclaw`) or the standard `usage` field. We scan those sources for a
+ * used/size pair and normalize it. Returns null when nothing usable is present.
+ */
+function extractContextUsage(response: unknown): ContextUsage | null {
+  if (!response || typeof response !== 'object') {
+    return null;
+  }
+  const res = response as Record<string, unknown>;
+  const candidates: Array<Record<string, unknown>> = [];
+
+  const meta = res._meta;
+  if (meta && typeof meta === 'object' && !Array.isArray(meta)) {
+    const metaObj = meta as Record<string, unknown>;
+    // Vendor namespaces nested under _meta (e.g. _meta.zeroclaw), then _meta itself.
+    for (const value of Object.values(metaObj)) {
+      if (value && typeof value === 'object' && !Array.isArray(value)) {
+        candidates.push(value as Record<string, unknown>);
+      }
+    }
+    candidates.push(metaObj);
+  }
+  if (res.usage && typeof res.usage === 'object' && !Array.isArray(res.usage)) {
+    candidates.push(res.usage as Record<string, unknown>);
+  }
+
+  for (const candidate of candidates) {
+    const used = pickCount(candidate, ['used', 'contextInputTokens', 'lastInputTokens']);
+    const size = pickCount(candidate, ['size', 'modelContextWindow', 'maxContextTokens']);
+    if (used !== undefined && size !== undefined && size > 0) {
+      const source = candidate.contextInputTokensSource ?? candidate.inputTokensSource;
+      return { used, size, isEstimate: source === 'estimate' };
+    }
+  }
+  return null;
+}
+
+function pickCount(obj: Record<string, unknown>, keys: string[]): number | undefined {
+  for (const key of keys) {
+    const value = obj[key];
+    if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+      return value;
+    }
+  }
+  return undefined;
+}
 
 /**
  * WebviewViewProvider for the ACP chat sidebar.
@@ -15,6 +78,7 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
 
   private view?: vscode.WebviewView;
   private updateListener: SessionUpdateListener;
+  private approvalUnsubscribe: (() => void) | null = null;
   private _hasChatContent = false;
 
   constructor(
@@ -33,6 +97,12 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
       this.handleSessionUpdate(update);
     };
     this.sessionUpdateHandler.addListener(this.updateListener);
+
+    // Mirror approval requests into the chat thread so the full command/diff
+    // is readable while the QuickPick is open.
+    this.approvalUnsubscribe = subscribeToApprovalRequests(event => {
+      this.postMessage({ type: 'approvalRequest', title: event.title, detail: event.detail });
+    });
   }
 
   /**
@@ -190,6 +260,7 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
         type: 'promptEnd',
         stopReason: response.stopReason,
         usage: (response as any).usage,
+        contextUsage: extractContextUsage(response),
       });
       this.sessionManager.touchHistory(activeId);
     } catch (e: any) {
@@ -642,11 +713,44 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
     .tool-call-inline .tc-icon.running { color: var(--vscode-progressBar-background); }
     .tool-call-inline .tc-icon.completed { color: var(--vscode-testing-iconPassed); }
     .tool-call-inline .tc-icon.failed { color: var(--vscode-testing-iconFailed); }
-    .tool-call-inline .tc-title {
+    .tool-call-inline .tc-body {
       flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .tool-call-inline .tc-title {
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
+    }
+    .tool-call-inline.has-detail { cursor: pointer; }
+    .tool-call-inline.has-detail .tc-title::before { content: '▸ '; }
+    .tool-call-inline.has-detail.expanded .tc-title::before { content: '▾ '; }
+    .tool-call-inline .tc-detail.collapsed { display: none; }
+    .tool-call-inline .tc-detail,
+    .tool-call .tc-detail,
+    .approval-request .tc-detail {
+      color: var(--vscode-descriptionForeground);
+      font-size: 0.95em;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 8em;
+      overflow-y: auto;
+    }
+
+    /* Approval request card (mirrors the QuickPick into the chat thread) */
+    .approval-request {
+      padding: 8px 12px;
+      border-radius: var(--message-radius);
+      background: var(--vscode-editorWidget-background);
+      border: 1px solid var(--vscode-panel-border);
+      font-size: 0.9em;
+    }
+    .approval-request .approval-title {
+      font-weight: 600;
+      margin-bottom: 4px;
     }
 
     /* Legacy standalone tool-call card (for history restore) */
@@ -990,6 +1094,40 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
       gap: 6px;
       flex-shrink: 0;
     }
+    .context-usage {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      margin-right: auto;
+      min-width: 0;
+      font-size: 0.72em;
+      opacity: 0.75;
+      cursor: default;
+    }
+    .context-usage[hidden] { display: none; }
+    .context-meter {
+      width: 64px;
+      height: 5px;
+      background: rgba(128, 128, 128, 0.25);
+      border-radius: 3px;
+      overflow: hidden;
+      flex-shrink: 0;
+    }
+    .context-meter-fill {
+      display: block;
+      height: 100%;
+      width: 0;
+      border-radius: 3px;
+      background: var(--vscode-charts-blue, #4a9eff);
+      transition: width 0.3s ease;
+    }
+    .context-meter-fill.warn { background: var(--vscode-editorWarning-foreground, #d99a2b); }
+    .context-meter-fill.crit { background: var(--vscode-errorForeground, #e5534b); }
+    .context-text {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
 
     /* Send / Stop toggle button — pill-shaped */
     .send-stop-btn {
@@ -1181,6 +1319,10 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
       ></textarea>
     </div>
     <div class="input-send-row">
+      <span class="context-usage" id="contextUsage" hidden>
+        <span class="context-meter"><span class="context-meter-fill" id="contextMeterFill"></span></span>
+        <span class="context-text" id="contextText"></span>
+      </span>
       <button class="send-stop-btn send" id="sendStopBtn">Send</button>
     </div>
   </div>
@@ -1288,7 +1430,7 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
             addThoughtDOM(item.text, item.durationSec || 0);
             break;
           case 'toolCall':
-            addToolCallDOM(item.toolCallId, item.title, item.status);
+            addToolCallDOM(item.toolCallId, item.title, item.status, item.detail);
             break;
           case 'plan':
             addPlanDOM(item.plan);
@@ -1973,6 +2115,19 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
     }
 
     // Ensure the current turn has a tools container
+    // Make a tool-call detail block collapsible (collapsed by default). Clicking
+    // the card toggles it; clicks inside the detail are ignored so output text
+    // can still be selected and copied.
+    function makeDetailCollapsible(cardEl, detailEl) {
+      detailEl.classList.add('collapsed');
+      cardEl.classList.add('has-detail');
+      cardEl.addEventListener('click', e => {
+        if (detailEl.contains(e.target)) return;
+        detailEl.classList.toggle('collapsed');
+        cardEl.classList.toggle('expanded', !detailEl.classList.contains('collapsed'));
+      });
+    }
+
     function ensureTurnTools() {
       if (!currentTurnEl) {
         // Create turn container if none (e.g., tool call before first text)
@@ -2008,13 +2163,34 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
       }
     }
 
-    function addToolCall(toolCallId, title, status) {
-      chatHistory.push({ kind: 'toolCall', toolCallId, title, status });
-      saveState();
-      addToolCallInline(toolCallId, title, status);
+    // Flatten ACP tool-call content blocks (commands, diffs) into readable
+    // text. Mirrors describeToolCall() in src/handlers/PermissionHandler.ts.
+    function describeToolCallContent(content) {
+      if (!Array.isArray(content)) return '';
+      const parts = [];
+      for (const block of content) {
+        if (!block) continue;
+        if (block.type === 'content' && block.content && block.content.type === 'text') {
+          parts.push(block.content.text);
+        } else if (block.type === 'diff') {
+          const lines = [block.path];
+          if (block.oldText) lines.push('- ' + block.oldText);
+          lines.push('+ ' + block.newText);
+          parts.push(lines.join('\\n'));
+        } else if (block.type === 'terminal') {
+          parts.push('[terminal ' + block.terminalId + ']');
+        }
+      }
+      return parts.join('\\n').trim();
     }
 
-    function addToolCallInline(toolCallId, title, status) {
+    function addToolCall(toolCallId, title, status, detail) {
+      chatHistory.push({ kind: 'toolCall', toolCallId, title, status, detail: detail || '' });
+      saveState();
+      addToolCallInline(toolCallId, title, status, detail);
+    }
+
+    function addToolCallInline(toolCallId, title, status, detail) {
       hideEmpty();
       ensureTurnTools();
       currentToolCount++;
@@ -2028,30 +2204,46 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
       el.id = 'tc-' + toolCallId;
       el.innerHTML =
         '<span class="tc-icon ' + status + '">' + getStatusIcon(status) + '</span>' +
-        '<span class="tc-title">' + escapeHtml(title || 'Tool Call') + '</span>';
+        '<span class="tc-body">' +
+          '<span class="tc-title">' + escapeHtml(title || 'Tool Call') + '</span>' +
+        '</span>';
+      if (detail) {
+        const detailEl = document.createElement('div');
+        detailEl.className = 'tc-detail';
+        detailEl.textContent = detail;
+        el.querySelector('.tc-body').appendChild(detailEl);
+        makeDetailCollapsible(el, detailEl);
+      }
       currentToolsListEl.appendChild(el);
       toolCalls[toolCallId] = el;
       scrollToBottom();
     }
 
     // Fallback DOM builder for history restore (standalone card)
-    function addToolCallDOM(toolCallId, title, status) {
+    function addToolCallDOM(toolCallId, title, status, detail) {
       hideEmpty();
       const el = document.createElement('div');
       el.className = 'tool-call';
       el.id = 'tc-' + toolCallId;
       el.innerHTML = '<span class="title">' + escapeHtml(title || 'Tool Call') + '</span>'
         + '<span class="status-badge ' + status + '">' + status + '</span>';
+      if (detail) {
+        const detailEl = document.createElement('div');
+        detailEl.className = 'tc-detail';
+        detailEl.textContent = detail;
+        el.appendChild(detailEl);
+      }
       messagesEl.appendChild(el);
       toolCalls[toolCallId] = el;
       scrollToBottom();
     }
 
-    function updateToolCall(toolCallId, status, title) {
+    function updateToolCall(toolCallId, status, title, detail) {
       for (let i = chatHistory.length - 1; i >= 0; i--) {
         if (chatHistory[i].kind === 'toolCall' && chatHistory[i].toolCallId === toolCallId) {
           chatHistory[i].status = status;
           if (title) chatHistory[i].title = title;
+          if (detail) chatHistory[i].detail = detail;
           break;
         }
       }
@@ -2069,6 +2261,19 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
           const titleEl = el.querySelector('.tc-title');
           if (titleEl) titleEl.textContent = title;
         }
+        if (detail) {
+          const bodyEl = el.querySelector('.tc-body');
+          if (bodyEl) {
+            let detailEl = bodyEl.querySelector('.tc-detail');
+            if (!detailEl) {
+              detailEl = document.createElement('div');
+              detailEl.className = 'tc-detail';
+              bodyEl.appendChild(detailEl);
+              makeDetailCollapsible(el, detailEl);
+            }
+            detailEl.textContent = detail;
+          }
+        }
         return;
       }
       // Legacy card style fallback
@@ -2081,6 +2286,73 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
         const titleEl = el.querySelector('.title');
         if (titleEl) titleEl.textContent = title;
       }
+      if (detail) {
+        let detailEl = el.querySelector('.tc-detail');
+        if (!detailEl) {
+          detailEl = document.createElement('div');
+          detailEl.className = 'tc-detail';
+          el.appendChild(detailEl);
+        }
+        detailEl.textContent = detail;
+      }
+    }
+
+    // Render the context-window meter from a generic { used, size, isEstimate }
+    // object (the ACP UsageUpdate shape). Stays hidden until real data arrives.
+    function renderContextUsage(usage) {
+      const wrap = document.getElementById('contextUsage');
+      const fill = document.getElementById('contextMeterFill');
+      const text = document.getElementById('contextText');
+      if (!wrap || !fill || !text || !usage) {
+        return;
+      }
+      const size = typeof usage.size === 'number' ? usage.size : 0;
+      if (size <= 0) {
+        return;
+      }
+      const used = typeof usage.used === 'number' ? usage.used : 0;
+      const pct = Math.max(0, Math.min(100, Math.round((used / size) * 100)));
+      fill.style.width = pct + '%';
+      fill.classList.toggle('warn', pct >= 75 && pct < 90);
+      fill.classList.toggle('crit', pct >= 90);
+      const approx = usage.isEstimate ? '≈ ' : '';
+      text.textContent = approx + formatTokenCount(used) + ' / ' + formatTokenCount(size) + ' · ' + pct + '%';
+      wrap.title = 'Context window: ' + formatTokenCount(used) + ' of ' + formatTokenCount(size) + ' tokens (' + pct + '%)' + (usage.isEstimate ? ' — estimated' : '');
+      wrap.hidden = false;
+    }
+
+    // Compact token count: 950 -> "950", 1820 -> "1.8k", 1234567 -> "1.2M".
+    function formatTokenCount(n) {
+      let s;
+      if (n >= 1000000) {
+        s = (n / 1000000).toFixed(1);
+        if (s.slice(-2) === '.0') { s = s.slice(0, -2); }
+        return s + 'M';
+      }
+      if (n >= 1000) {
+        s = (n / 1000).toFixed(1);
+        if (s.slice(-2) === '.0') { s = s.slice(0, -2); }
+        return s + 'k';
+      }
+      return String(n);
+    }
+
+    function addApprovalRequest(title, detail) {
+      hideEmpty();
+      // Place the approval inside this turn's tool-call section so it reads
+      // as a precursor to the tool call that follows (created on demand).
+      ensureTurnTools();
+      const el = document.createElement('div');
+      el.className = 'approval-request';
+      el.innerHTML = '<div class="approval-title">🔐 ' + escapeHtml(title || 'Approval Request') + '</div>';
+      if (detail) {
+        const detailEl = document.createElement('div');
+        detailEl.className = 'tc-detail';
+        detailEl.textContent = detail;
+        el.appendChild(detailEl);
+      }
+      currentToolsListEl.appendChild(el);
+      scrollToBottom();
     }
 
     function addPlan(plan) {
@@ -2252,6 +2524,10 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
           break;
 
         case 'promptEnd':
+          // Update the context-window meter from this turn's usage, if reported.
+          if (msg.contextUsage) {
+            renderContextUsage(msg.contextUsage);
+          }
           // Finalize thought block if present
           if (currentThoughtText) {
             finalizeThought();
@@ -2330,6 +2606,10 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
 
         case 'sessionUpdate':
           handleUpdate(msg.update);
+          break;
+
+        case 'approvalRequest':
+          addApprovalRequest(msg.title, msg.detail);
           break;
 
         case 'modesUpdate':
@@ -2478,6 +2758,7 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
             tc.toolCallId || 'unknown',
             tc.title || 'Tool Call',
             tc.status || 'pending',
+            describeToolCallContent(tc.content),
           );
           break;
         }
@@ -2487,6 +2768,7 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
             update.toolCallId || 'unknown',
             update.status || 'completed',
             update.title,
+            describeToolCallContent(update.content),
           );
           break;
         }
@@ -2546,6 +2828,10 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
 
   dispose(): void {
     this.sessionUpdateHandler.removeListener(this.updateListener);
+    if (this.approvalUnsubscribe) {
+      this.approvalUnsubscribe();
+      this.approvalUnsubscribe = null;
+    }
   }
 }
 
