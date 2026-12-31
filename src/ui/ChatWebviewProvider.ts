@@ -8,6 +8,68 @@ import { sendEvent } from '../utils/TelemetryManager';
 import { subscribeToApprovalRequests } from '../handlers/PermissionHandler';
 
 /**
+ * Generic context-window usage for the chat meter, mirroring the ACP
+ * UsageUpdate shape ({ used, size }) rather than any single agent's field
+ * names. `isEstimate` is true when the agent reports the count as approximate.
+ */
+interface ContextUsage {
+  used: number;
+  size: number;
+  isEstimate: boolean;
+}
+
+/**
+ * Extract context-window usage from an ACP prompt response, agent-agnostically.
+ *
+ * The ACP spec models this as a UsageUpdate ({ used, size }); agents may instead
+ * surface the same numbers under `_meta` (ZeroClaw nests them under
+ * `_meta.zeroclaw`) or the standard `usage` field. We scan those sources for a
+ * used/size pair and normalize it. Returns null when nothing usable is present.
+ */
+function extractContextUsage(response: unknown): ContextUsage | null {
+  if (!response || typeof response !== 'object') {
+    return null;
+  }
+  const res = response as Record<string, unknown>;
+  const candidates: Array<Record<string, unknown>> = [];
+
+  const meta = res._meta;
+  if (meta && typeof meta === 'object' && !Array.isArray(meta)) {
+    const metaObj = meta as Record<string, unknown>;
+    // Vendor namespaces nested under _meta (e.g. _meta.zeroclaw), then _meta itself.
+    for (const value of Object.values(metaObj)) {
+      if (value && typeof value === 'object' && !Array.isArray(value)) {
+        candidates.push(value as Record<string, unknown>);
+      }
+    }
+    candidates.push(metaObj);
+  }
+  if (res.usage && typeof res.usage === 'object' && !Array.isArray(res.usage)) {
+    candidates.push(res.usage as Record<string, unknown>);
+  }
+
+  for (const candidate of candidates) {
+    const used = pickCount(candidate, ['used', 'contextInputTokens', 'lastInputTokens']);
+    const size = pickCount(candidate, ['size', 'modelContextWindow', 'maxContextTokens']);
+    if (used !== undefined && size !== undefined && size > 0) {
+      const source = candidate.contextInputTokensSource ?? candidate.inputTokensSource;
+      return { used, size, isEstimate: source === 'estimate' };
+    }
+  }
+  return null;
+}
+
+function pickCount(obj: Record<string, unknown>, keys: string[]): number | undefined {
+  for (const key of keys) {
+    const value = obj[key];
+    if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+      return value;
+    }
+  }
+  return undefined;
+}
+
+/**
  * WebviewViewProvider for the ACP chat sidebar.
  * Renders chat messages, tool calls, plans, and handles user input.
  */
@@ -198,6 +260,7 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
         type: 'promptEnd',
         stopReason: response.stopReason,
         usage: (response as any).usage,
+        contextUsage: extractContextUsage(response),
       });
       this.sessionManager.touchHistory(activeId);
     } catch (e: any) {
@@ -1031,6 +1094,40 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
       gap: 6px;
       flex-shrink: 0;
     }
+    .context-usage {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      margin-right: auto;
+      min-width: 0;
+      font-size: 0.72em;
+      opacity: 0.75;
+      cursor: default;
+    }
+    .context-usage[hidden] { display: none; }
+    .context-meter {
+      width: 64px;
+      height: 5px;
+      background: rgba(128, 128, 128, 0.25);
+      border-radius: 3px;
+      overflow: hidden;
+      flex-shrink: 0;
+    }
+    .context-meter-fill {
+      display: block;
+      height: 100%;
+      width: 0;
+      border-radius: 3px;
+      background: var(--vscode-charts-blue, #4a9eff);
+      transition: width 0.3s ease;
+    }
+    .context-meter-fill.warn { background: var(--vscode-editorWarning-foreground, #d99a2b); }
+    .context-meter-fill.crit { background: var(--vscode-errorForeground, #e5534b); }
+    .context-text {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
 
     /* Send / Stop toggle button — pill-shaped */
     .send-stop-btn {
@@ -1222,6 +1319,10 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
       ></textarea>
     </div>
     <div class="input-send-row">
+      <span class="context-usage" id="contextUsage" hidden>
+        <span class="context-meter"><span class="context-meter-fill" id="contextMeterFill"></span></span>
+        <span class="context-text" id="contextText"></span>
+      </span>
       <button class="send-stop-btn send" id="sendStopBtn">Send</button>
     </div>
   </div>
@@ -2196,6 +2297,46 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
       }
     }
 
+    // Render the context-window meter from a generic { used, size, isEstimate }
+    // object (the ACP UsageUpdate shape). Stays hidden until real data arrives.
+    function renderContextUsage(usage) {
+      const wrap = document.getElementById('contextUsage');
+      const fill = document.getElementById('contextMeterFill');
+      const text = document.getElementById('contextText');
+      if (!wrap || !fill || !text || !usage) {
+        return;
+      }
+      const size = typeof usage.size === 'number' ? usage.size : 0;
+      if (size <= 0) {
+        return;
+      }
+      const used = typeof usage.used === 'number' ? usage.used : 0;
+      const pct = Math.max(0, Math.min(100, Math.round((used / size) * 100)));
+      fill.style.width = pct + '%';
+      fill.classList.toggle('warn', pct >= 75 && pct < 90);
+      fill.classList.toggle('crit', pct >= 90);
+      const approx = usage.isEstimate ? '≈ ' : '';
+      text.textContent = approx + formatTokenCount(used) + ' / ' + formatTokenCount(size) + ' · ' + pct + '%';
+      wrap.title = 'Context window: ' + formatTokenCount(used) + ' of ' + formatTokenCount(size) + ' tokens (' + pct + '%)' + (usage.isEstimate ? ' — estimated' : '');
+      wrap.hidden = false;
+    }
+
+    // Compact token count: 950 -> "950", 1820 -> "1.8k", 1234567 -> "1.2M".
+    function formatTokenCount(n) {
+      let s;
+      if (n >= 1000000) {
+        s = (n / 1000000).toFixed(1);
+        if (s.slice(-2) === '.0') { s = s.slice(0, -2); }
+        return s + 'M';
+      }
+      if (n >= 1000) {
+        s = (n / 1000).toFixed(1);
+        if (s.slice(-2) === '.0') { s = s.slice(0, -2); }
+        return s + 'k';
+      }
+      return String(n);
+    }
+
     function addApprovalRequest(title, detail) {
       hideEmpty();
       // Place the approval inside this turn's tool-call section so it reads
@@ -2383,6 +2524,10 @@ export class ChatWebviewProvider implements vscode.WebviewViewProvider {
           break;
 
         case 'promptEnd':
+          // Update the context-window meter from this turn's usage, if reported.
+          if (msg.contextUsage) {
+            renderContextUsage(msg.contextUsage);
+          }
           // Finalize thought block if present
           if (currentThoughtText) {
             finalizeThought();
