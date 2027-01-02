@@ -4,6 +4,11 @@ All notable changes to the "vscode-acp" extension will be documented in this fil
 
 Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how to structure this file.
 
+## [Unreleased]
+
+### Added
+- **xibe**: Added [xibe](https://xibe.ai/docs/acp) as a pre-configured agent (`xibe acp`).
+
 ## [0.2.0] - 2026-05-16
 
 ### Added
