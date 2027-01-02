@@ -367,6 +367,13 @@
                 "acp"
               ],
               "env": {}
+            },
+            "xibe": {
+              "command": "xibe",
+              "args": [
+                "acp"
+              ],
+              "env": {}
             }
           }
         },
